@@ -4,6 +4,7 @@ import asyncio
 from app.services.client import IBClient
 from app.core.setup_logging import logger
 from app.models import AccountSummary, AccountValue, Position
+from app.services.formatter import format_currency_amount
 
 
 class AccountClient(IBClient):
@@ -108,12 +109,45 @@ class AccountClient(IBClient):
                     # Calculate normalized avg_cost (per share) using contract multiplier
                     try:
                         multiplier = float(item.contract.multiplier or 1)
-                        avg_cost = float(item.averageCost) / multiplier
+                        avg_cost_raw = float(item.averageCost) / multiplier
                     except (ValueError, TypeError, AttributeError):
                         logger.warning(
                             f"Invalid multiplier {item.contract.localSymbol}, using 1"
                         )
-                        avg_cost = float(item.averageCost)
+                        avg_cost_raw = float(item.averageCost)
+
+                    # Format currency values using locale from .env
+                    formatted_market_price = (
+                        format_currency_amount(
+                            float(item.marketPrice), item.contract.currency
+                        )
+                        if item.marketPrice
+                        else None
+                    )
+                    formatted_market_value = (
+                        format_currency_amount(
+                            float(item.marketValue), item.contract.currency
+                        )
+                        if item.marketValue
+                        else None
+                    )
+                    formatted_unrealized_pnl = (
+                        format_currency_amount(
+                            float(item.unrealizedPNL), item.contract.currency
+                        )
+                        if item.unrealizedPNL
+                        else None
+                    )
+                    formatted_realized_pnl = (
+                        format_currency_amount(
+                            float(item.realizedPNL), item.contract.currency
+                        )
+                        if item.realizedPNL
+                        else None
+                    )
+                    formatted_avg_cost = format_currency_amount(
+                        avg_cost_raw, item.contract.currency
+                    )
 
                     position = Position(
                         account=item.account,
@@ -122,19 +156,11 @@ class AccountClient(IBClient):
                         exchange=item.contract.exchange,
                         currency=item.contract.currency,
                         position=float(item.position),
-                        avg_cost=avg_cost,
-                        market_price=float(item.marketPrice)
-                        if item.marketPrice
-                        else None,
-                        market_value=float(item.marketValue)
-                        if item.marketValue
-                        else None,
-                        unrealized_pnl=float(item.unrealizedPNL)
-                        if item.unrealizedPNL
-                        else None,
-                        realized_pnl=float(item.realizedPNL)
-                        if item.realizedPNL
-                        else None,
+                        avg_cost=formatted_avg_cost,
+                        market_price=formatted_market_price,
+                        market_value=formatted_market_value,
+                        unrealized_pnl=formatted_unrealized_pnl,
+                        realized_pnl=formatted_realized_pnl,
                         contract_id=item.contract.conId
                         if hasattr(item.contract, "conId")
                         else None,
