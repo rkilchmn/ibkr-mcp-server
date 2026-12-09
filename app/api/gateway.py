@@ -152,7 +152,7 @@ async def connect_gateway(request: IBKRConnectionRequest = Body(...)) -> Gateway
         account = get_account_registry().get_by_username(request.username)
         return GatewayConnectResponse(
           success=True,
-          message=f"Successfully connected to IBKR Gateway",
+          message="Successfully connected to IBKR Gateway",
           account_id=account.account_id if account else None,
           username=request.username,
         )

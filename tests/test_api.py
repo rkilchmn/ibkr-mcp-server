@@ -1,6 +1,20 @@
 """Pytest tests for IBKR MCP Server API."""
 
-import pytest
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+os.environ.setdefault("IB_GATEWAY_USERNAME", "test")
+
+import asyncio  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+import pytest  # noqa: E402
+
+from app.gateway import docker_service as docker_service_module  # noqa: E402
+from app.gateway.docker_service import IBKRGatewayDockerService  # noqa: E402
 
 
 # ============================================================================
@@ -17,8 +31,12 @@ class TestGateway:
         response = session.get(f"{base_url}/gateway/status")
         assert response.status_code == 200
         data = response.json()
-        assert "is_running" in data
-        assert "container" in data
+        assert "accounts" in data
+        assert isinstance(data["accounts"], list)
+        for account in data["accounts"]:
+            assert "account_id" in account
+            assert "is_running" in account
+            assert "container" in account
 
     def test_gateway_logs(self, session, base_url):
         """Test GET /gateway/logs."""
@@ -133,6 +151,7 @@ class TestMarketData:
         )
         assert response.status_code in [200, 500]
 
+    @pytest.mark.parametrize("symbol", ["AAPL", "MSFT", "GOOGL"])
     def test_historical_data(self, session, base_url, symbol):
         """Test GET /ibkr/market_data/historical."""
         response = session.get(
@@ -279,3 +298,82 @@ class TestTrading:
         )
         # Order not found returns 500, invalid input returns 422
         assert response.status_code in [200, 422, 500]
+
+
+# ============================================================================
+# Health Check Unit Tests
+# ============================================================================
+
+
+class _FakeIB:
+    """Stand-in for ib_async.IB exposing the API surface the health check uses."""
+
+    def __init__(
+        self,
+        server_version=178,
+        connect_error=None,
+        handshake_completes=True,
+    ):
+        self._server_version = server_version
+        self._connect_error = connect_error
+        self._connected = handshake_completes
+        self.client = SimpleNamespace(serverVersion=lambda: self._server_version)
+        self.disconnects = 0
+
+    async def connectAsync(self, host, port, clientId):
+        if self._connect_error is not None:
+            raise self._connect_error
+
+    def isConnected(self):
+        return self._connected
+
+    def disconnect(self):
+        self.disconnects += 1
+        self._connected = False
+
+
+def _make_gateway_service(api_port=4002):
+    """Service without __init__: no docker client, no config side effects."""
+    svc = IBKRGatewayDockerService.__new__(IBKRGatewayDockerService)
+    svc.api_port = api_port
+    return svc
+
+
+@pytest.mark.unit
+class TestHealthCheckUnit:
+    """Unit tests for _sync_health_check with a mocked ib_async.IB."""
+
+    def test_ready_when_handshake_completes(self):
+        fake = _FakeIB(server_version=178)
+        with patch.object(docker_service_module, "IB", lambda: fake):
+            result = asyncio.run(_make_gateway_service()._sync_health_check())
+        assert result is True
+        assert fake.disconnects == 1
+
+    def test_connect_error_returns_false(self):
+        fake = _FakeIB(connect_error=ConnectionRefusedError("refused"))
+        with patch.object(docker_service_module, "IB", lambda: fake):
+            result = asyncio.run(_make_gateway_service()._sync_health_check())
+        assert result is False
+        assert fake.disconnects == 1
+
+    def test_incomplete_handshake_returns_false(self):
+        fake = _FakeIB(handshake_completes=False)
+        with patch.object(docker_service_module, "IB", lambda: fake):
+            result = asyncio.run(_make_gateway_service()._sync_health_check())
+        assert result is False
+
+    def test_zero_server_version_returns_false(self):
+        fake = _FakeIB(server_version=0)
+        with patch.object(docker_service_module, "IB", lambda: fake):
+            result = asyncio.run(_make_gateway_service()._sync_health_check())
+        assert result is False
+
+    def test_ib_async_exposes_server_version_via_client(self):
+        # Regression guard: reqServerVersion(Async) never existed in ib_async;
+        # the server version arrives with the connectAsync handshake.
+        from ib_async import IB
+
+        assert not hasattr(IB, "reqServerVersionAsync")
+        assert not hasattr(IB, "reqServerVersion")
+        assert hasattr(IB().client, "serverVersion")

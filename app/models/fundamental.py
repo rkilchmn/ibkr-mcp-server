@@ -1,5 +1,4 @@
 """Pydantic models for fundamental data."""
-from datetime import date
 from pydantic import BaseModel, Field
 
 

@@ -1,4 +1,5 @@
 """Pytest configuration for IBKR MCP Server tests."""
+
 import pytest
 import requests
 
@@ -6,23 +7,15 @@ import requests
 # Pytest configuration
 def pytest_configure(config):
     """Configure pytest."""
+    config.addinivalue_line("markers", "gateway: tests for gateway endpoints")
+    config.addinivalue_line("markers", "connection: tests for connection endpoints")
+    config.addinivalue_line("markers", "account: tests for account endpoints")
+    config.addinivalue_line("markers", "market_data: tests for market data endpoints")
+    config.addinivalue_line("markers", "contracts: tests for contract endpoints")
+    config.addinivalue_line("markers", "scanners: tests for scanner endpoints")
+    config.addinivalue_line("markers", "trading: tests for trading endpoints")
     config.addinivalue_line(
-        "markers", "gateway: tests for gateway endpoints"
-    )
-    config.addinivalue_line(
-        "markers", "connection: tests for connection endpoints"
-    )
-    config.addinivalue_line(
-        "markers", "account: tests for account endpoints"
-    )
-    config.addinivalue_line(
-        "markers", "market_data: tests for market data endpoints"
-    )
-    config.addinivalue_line(
-        "markers", "contracts: tests for contract endpoints"
-    )
-    config.addinivalue_line(
-        "markers", "scanners: tests for scanner endpoints"
+        "markers", "unit: fast unit tests that need no running server"
     )
 
 
@@ -30,6 +23,7 @@ def pytest_configure(config):
 def base_url():
     """Base URL for the API."""
     import os
+
     return os.environ.get("BASE_URL", "http://localhost:8000")
 
 
@@ -56,6 +50,6 @@ def make_request(session, method, url, **kwargs):
     kwargs.setdefault("timeout", 30)
     kwargs.setdefault("headers", {})
     kwargs["headers"].setdefault("Accept", "application/json")
-    
+
     response = session.request(method, url, **kwargs)
     return response

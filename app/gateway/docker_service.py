@@ -609,7 +609,8 @@ class IBKRGatewayDockerService:
             # initialized and not just the port open. ib_async 2.x has no
             # reqServerVersion request - the version arrives with connectAsync.
             return ib.client.serverVersion() > 0
-        except Exception:
+        except Exception as e:
+            logger.debug(f"IBKR health check probe failed: {e}")
             return False
         finally:
             if ib:

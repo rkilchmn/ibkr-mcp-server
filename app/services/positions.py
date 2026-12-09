@@ -1,5 +1,7 @@
 """Position operations."""
 
+import asyncio
+
 import pandas as pd
 from ib_async import util
 
@@ -19,8 +21,15 @@ class PositionClient(IBClient):
         """Get account positions."""
         try:
             await self._connect()
-            positions = util.df(self.ib.positions())
-            if positions.empty:
+            # ib.positions() only reads the wrapper cache, which stays empty
+            # unless an account-updates subscription succeeded - request
+            # positions directly. util.df() returns None for an empty list.
+            position_list = await asyncio.wait_for(
+                self.ib.reqPositionsAsync(),
+                timeout=self.config.ib_request_timeout,
+            )
+            positions = util.df(position_list)
+            if positions is None or positions.empty:
                 return []
 
             # Safely handle multiplier conversion with error checking

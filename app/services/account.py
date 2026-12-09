@@ -28,16 +28,14 @@ class AccountClient(IBClient):
             await self._connect()
 
             try:
-                # Always unsubscribe from any existing subscription first
-                self.ib.reqAccountUpdates(False)
-                await asyncio.sleep(0.1)
-
-                summary_items = self.ib.accountSummary()
-
-                if not summary_items:
-                    self.ib.reqAccountUpdates(True)
-                    await asyncio.sleep(2)
-                    summary_items = self.ib.accountSummary()
+                # accountSummary is a self-contained request in ib_async 2.x,
+                # but accountSummaryAsync() reuses the wrapper cache after the
+                # first load - force a fresh request so repeated calls stay current.
+                await asyncio.wait_for(
+                    self.ib.reqAccountSummaryAsync(),
+                    timeout=self.config.ib_request_timeout,
+                )
+                summary_items = await self.ib.accountSummaryAsync()
 
                 return [
                     AccountSummary(
@@ -51,12 +49,6 @@ class AccountClient(IBClient):
             except Exception as e:
                 logger.error(f"Failed to get account summary: {e}")
                 raise
-            finally:
-                # Always unsubscribe to prevent hitting rate limits
-                try:
-                    self.ib.reqAccountUpdates(False)
-                except Exception:
-                    pass
 
     async def get_account_values(self) -> list[AccountValue]:
         """Get account values.
@@ -95,14 +87,17 @@ class AccountClient(IBClient):
             result = []
 
             for account in accounts:
-                # Subscribe to account and portfolio updates
-                try:
-                    await asyncio.wait_for(
-                        self.ib.reqAccountUpdatesAsync(account),
-                        timeout=self.config.ib_request_timeout,
-                    )
-                except (asyncio.TimeoutError, Exception) as e:
-                    logger.warning(f"Account updates timeout for {account}: {e}")
+                # Subscribe at the client level: reqAccountUpdatesAsync's future
+                # only resolves on accountDownloadEnd, which TWS never sends for
+                # accounts with an empty portfolio, so it would always hang until
+                # timeout. Give the streaming a bounded window instead.
+                self.ib.client.reqAccountUpdates(True, account)
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 5.0
+                while loop.time() < deadline and not self.ib.accountValues():
+                    await asyncio.sleep(0.1)
+                # Grace window for portfolio messages to arrive.
+                await asyncio.sleep(2.0)
 
                 # Get portfolio items for this account
                 for item in self.ib.portfolio(account):
