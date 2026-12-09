@@ -8,75 +8,89 @@ from contextlib import asynccontextmanager
 from app.api import gateway
 from app.api.ibkr import ibkr_router
 from app.core.setup_logging import setup_logging
+from app.core.accounts import remote_desktop_access
+from app.util.terminal import terminal_link
 
 logger = setup_logging()
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-  """Lifespan events for the application."""
-  port = getattr(app.state, 'port', 8000)
-  logger.info(f"Starting IBKR API/MCP Server on port {port}...")
-  from app.core.config import get_config
-  cfg = get_config()
-  logger.info(
-    f"IBKR Gateway readonly={cfg.ib_gateway_readonly} "
-    f"(change with --read-only-api=false)"
-  )
-  logger.info(
-    f"MCP transport={cfg.mcp_transport} "
-    f"(change with --mcp-transport=sse)"
-  )
-  try:
-    # Start one gateway container per configured account, in parallel.
-    results = await gateway.gateway_manager.start_all_gateways()
-    started = [aid for aid, ok in results.items() if ok]
-    failed = [aid for aid, ok in results.items() if not ok]
-    for account_id in started:
-      logger.info(f"IBKR Gateway for account {account_id} started successfully!")
-    for account_id in failed:
-      logger.error(f"Failed to start IBKR Gateway for account {account_id}.")
-    if started:
-      if cfg.mcp_transport == "streamable-http":
-        mcp.mount_http()
-      else:
-        mcp.mount_sse()
-    else:
-      logger.error("Failed to start any IBKR Gateway.")
-  except Exception:
-    logger.exception("Error starting IBKR Gateways.")
+    """Lifespan events for the application."""
+    port = getattr(app.state, "port", 8000)
+    logger.info(f"Starting IBKR API/MCP Server on port {port}...")
+    from app.core.config import get_config
 
-  yield
+    cfg = get_config()
+    logger.info(
+        f"IBKR Gateway readonly={cfg.ib_gateway_readonly} "
+        f"(change with --read-only-api=false)"
+    )
+    logger.info(f"MCP transport={cfg.mcp_transport} (change with --mcp-transport=sse)")
+    try:
+        # Start one gateway container per configured account, in parallel.
+        results = await gateway.gateway_manager.start_all_gateways()
+        started = [aid for aid, ok in results.items() if ok]
+        failed = [aid for aid, ok in results.items() if not ok]
+        for account_id in started:
+            account = gateway.gateway_manager.registry.get(account_id)
+            if account is not None:
+                access_type, access_port = remote_desktop_access(account)
+                url = f"{access_type}://localhost:{access_port}"
+                image = account.docker_image
+            else:
+                url = "http://localhost:8000"
+                image = "unknown"
+            logger.info(
+                f"IBKR Gateway for account {account_id} started successfully! "
+                f"Image: {image} Access: {terminal_link(url)}"
+            )
+        for account_id in failed:
+            logger.error(f"Failed to start IBKR Gateway for account {account_id}.")
+        if started:
+            if cfg.mcp_transport == "streamable-http":
+                mcp.mount_http()
+            else:
+                mcp.mount_sse()
+        else:
+            logger.error("Failed to start any IBKR Gateway.")
+    except Exception:
+        logger.exception("Error starting IBKR Gateways.")
 
-  # Shutdown
-  logger.info("Shutting down IBKR MCP Server...")
+    yield
 
-  # Cleanup gateway
-  try:
-    await gateway.gateway_manager.cleanup()
-  except Exception:
-    logger.exception("Error during cleanup.")
+    # Shutdown
+    logger.info("Shutting down IBKR MCP Server...")
+
+    # Cleanup gateway
+    try:
+        await gateway.gateway_manager.cleanup()
+    except Exception:
+        logger.exception("Error during cleanup.")
 
 
 app = FastAPI(
-  title="IBKR MCP Server",
-  description="Interactive Brokers MCP Server",
-  version="1.0.0",
-  docs_url="/docs",
-  lifespan=lifespan,
+    title="IBKR MCP Server",
+    description="Interactive Brokers MCP Server",
+    version="1.0.0",
+    docs_url="/docs",
+    lifespan=lifespan,
 )
 
 # Include routers
 app.include_router(gateway.router)
 app.include_router(ibkr_router)
 
+
 @app.get("/", tags=["root"])
 def read_root() -> dict:
-  """Return the root endpoint."""
-  return {
-    "message": "Welcome to the IBKR MCP Server",
-    "docs": "/docs",
-    "gateway_endpoints": "/gateway",
-  }
+    """Return the root endpoint."""
+    return {
+        "message": "Welcome to the IBKR MCP Server",
+        "docs": "/docs",
+        "gateway_endpoints": "/gateway",
+    }
+
 
 # MCP server, attached to the FastAPI app
 mcp = FastApiMCP(app, exclude_tags=["root"])

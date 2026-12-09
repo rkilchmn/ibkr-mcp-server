@@ -54,7 +54,7 @@ IB_GATEWAY_CREDENTIALS_PATH=/secure/secrets   # looks for /secure/secrets/ebljlc
 IB_GATEWAY_PASSWORD_FILE=/secure/path/tws_password
 ```
 
-**Optional abc password file:** set `PASSWORD_FILE` to specify a host path to an additional secret file that will be bind-mounted into the container at `/run/secrets/abc_password` (exposed as `PASSWD_FILE` env var inside the container). Default: `~/.secrets/ib-gateway/abc_password` (or `<IB_GATEWAY_CREDENTIALS_PATH>/abc_password` if that's set). Can also use `--password-file` CLI arg:
+**Optional abc password file:** set `PASSWORD_FILE` to specify a host path to an additional secret file that will be bind-mounted into the container at `/run/secrets/abc_password` (exposed as `RDP_PASSWORD_FILE` env var inside `tws-rdesktop` containers, or `PASSWD_FILE` inside other images). Default: `~/.secrets/ib-gateway/abc_password` (or `<IB_GATEWAY_CREDENTIALS_PATH>/abc_password` if that's set). Can also use `--password-file` CLI arg:
 
 ```bash
 PASSWORD_FILE=/secure/path/abc_password
