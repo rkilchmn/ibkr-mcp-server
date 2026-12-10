@@ -12,6 +12,15 @@ from app.api.ibkr.ib_constants import LIVE, DELAYED
 from app.core.setup_logging import logger
 from app.models import MarketData, GreeksData, BarData
 
+# errorEvents that mean "this ticker will never quote": 200 "no security
+# definition", 10089/10091 "requires additional subscription for API", 10168
+# "not subscribed, delayed not enabled". IBKR's errorEvent also fires for
+# warnings (2100..2199) and transient states -- e.g. 2187 "generic tick data
+# not available on delayed fallback", 10197 "competing live session", 101
+# "max tickers reached" -- where the quote still arrives, so those must not
+# count as rejections.
+_TERMINAL_MARKET_DATA_ERRORS = frozenset({200, 10089, 10091, 10168})
+
 class MarketDataClient(IBClient):
   """Market data operations."""
 
@@ -337,13 +346,48 @@ class MarketDataClient(IBClient):
         result = self._process_tickers(tickers, timezone_mapping)
       else:
         # Streaming mode - wait for data to stabilize
-        tickers = [self.ib.reqMktData(contract, genericTickList=generic_tick_list) for contract in qualified_contracts]
+        #
+        # IBKR answers a contract it will never quote with a terminal
+        # *error event* (_TERMINAL_MARKET_DATA_ERRORS: 200 "no security
+        # definition", 10089/10091 "requires additional subscription") well
+        # inside the wait window, and such a ticker never fills. Requiring
+        # every ticker to have `time` therefore made each chunk containing one
+        # dead contract pay the full timeout even though the healthy ones were
+        # ready in ~2s. Reject the errored contracts up front and let the ones
+        # IBKR did accept decide when the wait is over; a rejected ticker that
+        # does fill is still returned, since processing filters on `time`.
+        rejected: set[int] = set()
+        index_by_contract = {id(c): i for i, c in enumerate(qualified_contracts)}
+        tickers = []
 
-        result = []
+        def _on_error(reqId, errorCode, errorString, contract):
+            if errorCode not in _TERMINAL_MARKET_DATA_ERRORS:
+                return
+            idx = index_by_contract.get(id(contract)) if contract is not None else None
+            if idx is not None:
+                rejected.add(idx)
+
+        self.ib.errorEvent += _on_error
         try:
+            tickers = [self.ib.reqMktData(contract, genericTickList=generic_tick_list) for contract in qualified_contracts]
+
+            result = []
             # Wait until all tickers have data and have stabilized (no changes for 2 cycles)
             timeout = self.config.ib_request_timeout
             interval = 0.5
+            # ...or, when ib_md_quiesce_cycles is enabled, until the quotes stop
+            # arriving: a contract IBKR accepted but will never quote sends
+            # nothing at all, so "wait for every ticker" always costs the full
+            # timeout. Off by default -- see the config note for why a short
+            # window truncates slow-but-alive streams.
+            quiesce_cycles = getattr(self.config, "ib_md_quiesce_cycles", 0) or 0
+            # Per-ticker no-data deadline: a ticker that has sent nothing for
+            # this long is a phantom -- reqMktData accepted it, but the account
+            # has no entitlement or the contract is delisted, so IBKR never
+            # quotes it and sends no error event. Only a deadline stops it from
+            # holding the whole batch for the full ib_request_timeout.
+            dead_ticker_seconds = float(getattr(self.config, "ib_md_dead_ticker_seconds", 8) or 0)
+            dead_cycles = int(dead_ticker_seconds / interval) if dead_ticker_seconds > 0 else 0
             loop = asyncio.get_event_loop()
             start = loop.time()
             
@@ -355,16 +399,71 @@ class MarketDataClient(IBClient):
             stable_cycles = 0
             prev_snapshot = None
             ready = False
+            # Track when the number of tickers holding data last grew, so a
+            # stalled batch can be cut short instead of running out the clock.
+            # Only the *count* is watched: during active trading the quotes that
+            # did arrive keep ticking, so demanding they sit still would never
+            # settle -- and the timeout path below already returns whatever is
+            # current, mid-tick included.
+            cycle = 0
+            filled_count = -1
+            last_growth = 0
             
             while not ready:
                 await asyncio.sleep(interval)
+                cycle += 1
+                
+                # Only the contracts IBKR has not rejected hold up the wait.
+                waiting = [t for i, t in enumerate(tickers) if i not in rejected]
+                if not waiting:
+                    # Nothing left to wait for: every contract was rejected.
+                    with_data = [t for t in tickers if t.time is not None]
+                    logger.info(
+                        f"All {len(tickers)} ticker(s) rejected by the gateway; "
+                        f"returning {len(with_data)} quote(s)"
+                    )
+                    if with_data:
+                        result = self._process_tickers(with_data, timezone_mapping)
+                    break
                 
                 # Check if all tickers have time
-                all_have_time = all(ticker.time is not None for ticker in tickers)
+                all_have_time = all(ticker.time is not None for ticker in waiting)
+                have_time_count = sum(1 for ticker in waiting if ticker.time is not None)
+                if have_time_count != filled_count:
+                    filled_count = have_time_count
+                    last_growth = cycle
                 
+                if quiesce_cycles and have_time_count and (cycle - last_growth) >= quiesce_cycles:
+                    # The quotes stopped arriving while some tickers are still
+                    # empty: those are never going to fill. Take what we have.
+                    logger.info(
+                        f"Market data went quiet after {have_time_count}/{len(waiting)} "
+                        f"ticker(s) ({cycle - last_growth} cycle(s) with no new quote, "
+                        f"{len(rejected)} rejected); stopping the wait early"
+                    )
+                    ready = True
+                    break
+
+                # Phantom check: tickers that sent nothing at all while the
+                # batch reached its deadline. Tickers that did send data are
+                # never dropped -- only the silent ones are released, so a
+                # merely-slow leg still has the full wait.
+                if dead_cycles and cycle >= dead_cycles:
+                    silent = [t for t in waiting if t.time is None]
+                    if silent:
+                        with_data = [t for t in tickers if t.time is not None]
+                        logger.info(
+                            f"{len(silent)} ticker(s) sent no data for "
+                            f"{dead_ticker_seconds:g}s; proceeding with "
+                            f"{len(with_data)}/{len(tickers)} quote(s)"
+                        )
+                        if with_data:
+                            result = self._process_tickers(with_data, timezone_mapping)
+                        break
+
                 if all_have_time:
                     # Check for changes since last iteration
-                    curr_snapshot = tuple(_get_ticker_snapshot(t) for t in tickers)
+                    curr_snapshot = tuple(_get_ticker_snapshot(t) for t in waiting)
                     
                     if prev_snapshot is not None and curr_snapshot == prev_snapshot:
                         stable_cycles += 1
@@ -390,13 +489,27 @@ class MarketDataClient(IBClient):
                         logger.info(f"Proceeding with {len(tickers)} tickers despite timeout")
                         ready = True
                     else:
+                        # Some tickers never got data (an expired contract IBKR
+                        # can no longer define, or a leg without a market-data
+                        # subscription). Return the ones that did instead of
+                        # dropping the whole batch: the caller asked for many
+                        # contracts and one dead contract must not blank every
+                        # quote in the chunk.
+                        with_data = [t for t in tickers if t.time is not None]
+                        if with_data:
+                            logger.info(f"Proceeding with {len(with_data)}/{len(tickers)} tickers despite timeout")
+                            result = self._process_tickers(with_data, timezone_mapping)
                         break
 
             # Process tickers
             if ready:
-              result = self._process_tickers(tickers, timezone_mapping)
+              filled = [t for t in tickers if t.time is not None]
+              if filled:
+                result = self._process_tickers(filled, timezone_mapping)
 
         finally:
+            self.ib.errorEvent -= _on_error
+
             # Cancel all streaming subscriptions
             for contract in qualified_contracts:
                 self.ib.cancelMktData(contract)

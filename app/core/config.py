@@ -53,6 +53,35 @@ class Config(BaseSettings):
   ib_connection_timeout: int = 300
   ib_gateway_timeout: int = 300
   ib_request_timeout: int = 10
+  # How many 0.5s polling cycles a bulk market-data request may go without a
+  # *newly arriving* quote before it stops waiting for the stragglers. IBKR
+  # accepts a subscription for a contract it will never quote (an expired or
+  # unsubscribed leg) and simply sends nothing, so without this every such
+  # contract costs the full ib_request_timeout.
+  #
+  # 0 disables the early exit. A tight window truncates slow-but-alive
+  # streams: measured on a 103-con_id bulk request, 4 cycles (2s) returned 31
+  # quotes where the full 10s wait returned 67, and the caller then counted
+  # those missing legs as misses and wrote them off. ib_request_timeout already
+  # bounds the wait, so the default is off; contracts IBKR actually rejects are
+  # still dropped up front through errorEvent (see get_tickers).
+  ib_md_quiesce_cycles: int = 0
+  # Per-ticker no-data deadline (seconds) for bulk market-data requests. A
+  # ticker that has sent nothing for this long is a phantom: reqMktData
+  # accepted it, but the account has no entitlement (or the contract is
+  # delisted), so IBKR never quotes it and sends no error event -- only a
+  # deadline stops it from holding the whole batch for the full
+  # ib_request_timeout. Tickers that did send data are never dropped; the
+  # silent ones are simply absent from the response, and the caller counts
+  # them as misses (a merely-slow leg is re-asked on the next pass and only
+  # written off after two consecutive misses).
+  #
+  # Keep below ib_request_timeout or the timeout path wins first. 0 disables.
+  # The default is deliberately conservative: on a healthy gateway the first
+  # quotes of a cold 103-con_id batch keep arriving for seconds (31 of 103 at
+  # 2s, 67 at 10s were measured), and a tighter value truncates the late
+  # arrivals -- see the ib_md_quiesce_cycles note above for that failure mode.
+  ib_md_dead_ticker_seconds: float = 8
 
 
 class ConfigManager:
