@@ -1,7 +1,7 @@
 [project]
 name = "ibkr-mcp-server"
 version = "0.1.0"
-description = "Add your description here"
+description = "Interactive Brokers via TWS API"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

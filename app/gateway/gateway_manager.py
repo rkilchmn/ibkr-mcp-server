@@ -80,11 +80,11 @@ class IBKRGatewayManager:
         logger.info(f"Gateway startup results: {status}")
         return status
 
-    async def stop_gateway(self, account_id: str | None = None) -> bool:
+    async def stop_gateway(self, account_id: str | None = None, *, force: bool = False) -> bool:
         """Stop the IBKR Gateway container for an account (default if omitted)."""
         try:
             account, service = self._service(account_id)
-            success = await service.stop_gateway(persist=config.ib_gateway_persist)
+            success = await service.stop_gateway(persist=config.ib_gateway_persist and not force)
             if success:
                 self.is_running[account.account_id] = False
                 logger.debug(f"IBKR Gateway for account {account.account_id} stopped")
@@ -157,26 +157,22 @@ class IBKRGatewayManager:
         log_lines = [line.strip() for line in logs.split("\n") if line.strip()]
         return {"logs": log_lines}
 
-    async def cleanup(self) -> None:
+    async def cleanup(self, *, force: bool = False) -> None:
         """Cleanup resources when shutting down (all account gateways)."""
-        if config.mode == "DEV":
+        if config.mode == "DEV" and not force:
             logger.info("Dev mode: Keeping IBKR Gateways running...")
             return
         try:
-            await asyncio.gather(
-                *[
-                    self.stop_gateway(account.account_id)
-                    for account in self.registry.accounts
-                ]
-            )
-
-            # Cleanup docker service resources
-            for service in self.docker_services.values():
-                if hasattr(service, "client") and service.client:
-                    service.client.close()
-        except Exception as e:
-            logger.error(f"Error during cleanup: {e}")
+            stopped = await asyncio.gather(*[
+                self.stop_gateway(account.account_id, force=force)
+                for account in self.registry.accounts
+            ])
+            if not all(stopped):
+                raise RuntimeError("Failed to stop one or more managed gateways")
         finally:
+            for service in self.docker_services.values():
+                if getattr(service, "client", None):
+                    service.client.close()
             for account_id in self.is_running:
                 self.is_running[account_id] = False
 

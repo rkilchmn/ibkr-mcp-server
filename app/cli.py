@@ -14,6 +14,7 @@ from app.core.config import DEFAULT_GATEWAY_IMAGE, init_config
 def parse_args() -> argparse.Namespace:
   """Parse command line arguments."""
   parser = argparse.ArgumentParser(description="IBKR MCP Server")
+  parser.add_argument("--stop-gateways", action="store_true", help="Stop configured containers and exit")
   parser.add_argument(
     "--mcp-port",
     type=int,
@@ -190,6 +191,12 @@ def main() -> None:
     or env.get("IB_GATEWAY_TWS_SETTINGS_PATH"),
     mcp_transport=args.mcp_transport,
   )
+
+  if args.stop_gateways:
+    import asyncio
+    from app.api.gateway import gateway_manager
+    asyncio.run(gateway_manager.cleanup(force=True))
+    return
 
   from app.main import app  # noqa: PLC0415
 

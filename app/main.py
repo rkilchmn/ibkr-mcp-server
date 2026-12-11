@@ -62,18 +62,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             logger.exception("Error starting IBKR Gateways.")
 
-    asyncio.create_task(_start_gateways_background())
-
-    yield
-
-    # Shutdown
-    logger.info("Shutting down IBKR MCP Server...")
-
-    # Cleanup gateway
+    startup = asyncio.create_task(_start_gateways_background())
     try:
+        yield
+    finally:
+        startup.cancel()
+        await asyncio.gather(startup, return_exceptions=True)
         await gateway.gateway_manager.cleanup()
-    except Exception:
-        logger.exception("Error during cleanup.")
 
 
 app = FastAPI(
