@@ -21,6 +21,39 @@ from app.models import MarketData, GreeksData, BarData
 # count as rejections.
 _TERMINAL_MARKET_DATA_ERRORS = frozenset({200, 10089, 10091, 10168})
 
+# How many contracts one log line names before collapsing into "+N more". The
+# point of naming them is to identify the offenders, not to dump a hundred
+# con_ids into the log when a whole chunk is dead.
+_DESCRIBE_LIMIT = 10
+
+
+def _describe_tickers(tickers: list, limit: int = _DESCRIBE_LIMIT) -> str:
+  """Name tickers for a log line as "SYMBOL(conId,secType)", capped at *limit*.
+
+  A count of missing quotes does not say *which* contracts went unanswered, and
+  that is the only way to tell an expired option from an unsubscribed leg or a
+  delisted ticker. Options carry a localSymbol that already names expiry,
+  strike and right; anything else falls back to its symbol.
+  """
+  labels = []
+  for ticker in tickers:
+    contract = getattr(ticker, "contract", None)
+    if contract is None:
+      labels.append("?")
+      continue
+    symbol = (
+      getattr(contract, "localSymbol", "")
+      or getattr(contract, "symbol", "")
+      or "?"
+    )
+    sec_type = getattr(contract, "secType", "") or ""
+    con_id = getattr(contract, "conId", "")
+    labels.append(f"{symbol}({con_id},{sec_type})" if sec_type else f"{symbol}({con_id})")
+  if len(labels) <= limit:
+    return ", ".join(labels)
+  return ", ".join(labels[:limit]) + f", +{len(labels) - limit} more"
+
+
 class MarketDataClient(IBClient):
   """Market data operations."""
 
@@ -418,8 +451,10 @@ class MarketDataClient(IBClient):
                 if not waiting:
                     # Nothing left to wait for: every contract was rejected.
                     with_data = [t for t in tickers if t.time is not None]
+                    rejected_tickers = [tickers[i] for i in sorted(rejected)]
                     logger.info(
-                        f"All {len(tickers)} ticker(s) rejected by the gateway; "
+                        f"All {len(tickers)} ticker(s) rejected by the gateway "
+                        f"({_describe_tickers(rejected_tickers)}); "
                         f"returning {len(with_data)} quote(s)"
                     )
                     if with_data:
@@ -436,10 +471,12 @@ class MarketDataClient(IBClient):
                 if quiesce_cycles and have_time_count and (cycle - last_growth) >= quiesce_cycles:
                     # The quotes stopped arriving while some tickers are still
                     # empty: those are never going to fill. Take what we have.
+                    silent = [t for t in waiting if t.time is None]
                     logger.info(
                         f"Market data went quiet after {have_time_count}/{len(waiting)} "
                         f"ticker(s) ({cycle - last_growth} cycle(s) with no new quote, "
                         f"{len(rejected)} rejected); stopping the wait early"
+                        + (f"; no data for {_describe_tickers(silent)}" if silent else "")
                     )
                     ready = True
                     break
@@ -454,7 +491,8 @@ class MarketDataClient(IBClient):
                         with_data = [t for t in tickers if t.time is not None]
                         logger.info(
                             f"{len(silent)} ticker(s) sent no data for "
-                            f"{dead_ticker_seconds:g}s; proceeding with "
+                            f"{dead_ticker_seconds:g}s "
+                            f"({_describe_tickers(silent)}); proceeding with "
                             f"{len(with_data)}/{len(tickers)} quote(s)"
                         )
                         if with_data:
@@ -483,7 +521,12 @@ class MarketDataClient(IBClient):
                 # Check timeout
                 elapsed = loop.time() - start
                 if elapsed >= timeout:
-                    logger.warning(f"Timeout waiting for market data after {elapsed:.1f}s for {len(tickers)} tickers")
+                    missing = [t for t in tickers if t.time is None]
+                    logger.warning(
+                        f"Timeout waiting for market data after {elapsed:.1f}s for "
+                        f"{len(tickers)} tickers"
+                        + (f"; no data for {_describe_tickers(missing)}" if missing else "")
+                    )
                     # Still proceed if we have data, even if not fully stable
                     if all_have_time:
                         logger.info(f"Proceeding with {len(tickers)} tickers despite timeout")
