@@ -17,9 +17,11 @@ logger = setup_logging()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Lifespan events for the application."""
+    import asyncio
+    from app.core.config import get_config
+
     port = getattr(app.state, "port", 8000)
     logger.info(f"Starting IBKR API/MCP Server on port {port}...")
-    from app.core.config import get_config
 
     cfg = get_config()
     logger.info(
@@ -27,35 +29,40 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         f"(change with --read-only-api=false)"
     )
     logger.info(f"MCP transport={cfg.mcp_transport} (change with --mcp-transport=sse)")
-    try:
-        # Start one gateway container per configured account, in parallel.
-        results = await gateway.gateway_manager.start_all_gateways()
-        started = [aid for aid, ok in results.items() if ok]
-        failed = [aid for aid, ok in results.items() if not ok]
-        for account_id in started:
-            account = gateway.gateway_manager.registry.get(account_id)
-            if account is not None:
-                access_type, access_port = remote_desktop_access(account)
-                url = f"{access_type}://localhost:{access_port}"
-                image = account.docker_image
-            else:
-                url = "http://localhost:8000"
-                image = "unknown"
-            logger.info(
-                f"IBKR Gateway for account {account_id} started successfully! "
-                f"Image: {image} Access: {terminal_link(url)}"
-            )
-        for account_id in failed:
-            logger.error(f"Failed to start IBKR Gateway for account {account_id}.")
-        if started:
-            if cfg.mcp_transport == "streamable-http":
-                mcp.mount_http()
-            else:
-                mcp.mount_sse()
-        else:
-            logger.error("Failed to start any IBKR Gateway.")
-    except Exception:
-        logger.exception("Error starting IBKR Gateways.")
+
+    # Mount MCP immediately so server can serve requests while gateways start in background
+    if cfg.mcp_transport == "streamable-http":
+        mcp.mount_http()
+    else:
+        mcp.mount_sse()
+
+    # Start gateways in background; don't block server startup
+    async def _start_gateways_background() -> None:
+        try:
+            results = await gateway.gateway_manager.start_all_gateways()
+            started = [aid for aid, ok in results.items() if ok]
+            failed = [aid for aid, ok in results.items() if not ok]
+            for account_id in started:
+                account = gateway.gateway_manager.registry.get(account_id)
+                if account is not None:
+                    access_type, access_port = remote_desktop_access(account)
+                    url = f"{access_type}://localhost:{access_port}"
+                    image = account.docker_image
+                else:
+                    url = "http://localhost:8000"
+                    image = "unknown"
+                logger.info(
+                    f"IBKR Gateway for account {account_id} started successfully! "
+                    f"Image: {image} Access: {terminal_link(url)}"
+                )
+            for account_id in failed:
+                logger.error(f"Failed to start IBKR Gateway for account {account_id}.")
+            if not started:
+                logger.error("Failed to start any IBKR Gateway.")
+        except Exception:
+            logger.exception("Error starting IBKR Gateways.")
+
+    asyncio.create_task(_start_gateways_background())
 
     yield
 
