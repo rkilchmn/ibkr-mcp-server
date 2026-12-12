@@ -54,6 +54,25 @@ def _describe_tickers(tickers: list, limit: int = _DESCRIBE_LIMIT) -> str:
   return ", ".join(labels[:limit]) + f", +{len(labels) - limit} more"
 
 
+def _has_quote(ticker) -> bool:
+  """True when at least one *real* quote field has arrived on *ticker*.
+
+  ``ticker.time`` is stamped by ib_async's tcpDataProcessed for every
+  pending ticker whenever any TCP data lands, and the frozen farm
+  trickles a contract's snapshot in stages: a bare tick (time only)
+  within the first second, IBKR's -1/0 "empty price" markers around 4s,
+  and the real bid/ask/last burst seconds later (~5s for stocks, ~8s for
+  options, greeks trailing). "Has time" therefore means "some tick
+  arrived", not "a quote arrived" -- requiring a positive price/volume
+  field keeps the wait alive until the burst completes. nan and the -1/0
+  markers do not count.
+  """
+  for value in (ticker.bid, ticker.ask, ticker.last, ticker.close, ticker.volume):
+    if value is not None and value > 0:
+      return True
+  return False
+
+
 class MarketDataClient(IBClient):
   """Market data operations."""
 
@@ -400,7 +419,8 @@ class MarketDataClient(IBClient):
         # dead contract pay the full timeout even though the healthy ones were
         # ready in ~2s. Reject the errored contracts up front and let the ones
         # IBKR did accept decide when the wait is over; a rejected ticker that
-        # does fill is still returned, since processing filters on `time`.
+        # does fill is still returned, since processing keeps only tickers
+        # with a real quote.
         rejected: set[int] = set()
         index_by_contract = {id(c): i for i, c in enumerate(qualified_contracts)}
         tickers = []
@@ -473,7 +493,7 @@ class MarketDataClient(IBClient):
                 waiting = [t for i, t in enumerate(tickers) if i not in rejected]
                 if not waiting:
                     # Nothing left to wait for: every contract was rejected.
-                    with_data = [t for t in tickers if t.time is not None]
+                    with_data = [t for t in tickers if _has_quote(t)]
                     rejected_tickers = [tickers[i] for i in sorted(rejected)]
                     logger.info(
                         f"All {len(tickers)} ticker(s) rejected by the gateway "
@@ -484,19 +504,19 @@ class MarketDataClient(IBClient):
                         result = self._process_tickers(with_data, timezone_mapping)
                     break
                 
-                # Check if all tickers have time
-                all_have_time = all(ticker.time is not None for ticker in waiting)
-                have_time_count = sum(1 for ticker in waiting if ticker.time is not None)
-                if have_time_count != filled_count:
-                    filled_count = have_time_count
+                # Check if all tickers have a real quote
+                all_have_quote = all(_has_quote(ticker) for ticker in waiting)
+                have_quote_count = sum(1 for ticker in waiting if _has_quote(ticker))
+                if have_quote_count != filled_count:
+                    filled_count = have_quote_count
                     last_growth = cycle
                 
-                if quiesce_cycles and have_time_count and (cycle - last_growth) >= quiesce_cycles:
+                if quiesce_cycles and have_quote_count and (cycle - last_growth) >= quiesce_cycles:
                     # The quotes stopped arriving while some tickers are still
                     # empty: those are never going to fill. Take what we have.
-                    silent = [t for t in waiting if t.time is None]
+                    silent = [t for t in waiting if not _has_quote(t)]
                     logger.info(
-                        f"Market data went quiet after {have_time_count}/{len(waiting)} "
+                        f"Market data went quiet after {have_quote_count}/{len(waiting)} "
                         f"ticker(s) ({cycle - last_growth} cycle(s) with no new quote, "
                         f"{len(rejected)} rejected); stopping the wait early"
                         + (f"; no data for {_describe_tickers(silent)}" if silent else "")
@@ -504,14 +524,14 @@ class MarketDataClient(IBClient):
                     ready = True
                     break
 
-                # Phantom check: tickers that sent nothing at all while the
-                # batch reached its deadline. Tickers that did send data are
-                # never dropped -- only the silent ones are released, so a
+                # Phantom check: tickers that sent no real quote at all while
+                # the batch reached its deadline. Tickers that did send data
+                # are never dropped -- only the silent ones are released, so a
                 # merely-slow leg still has the full wait.
                 if dead_cycles and cycle >= dead_cycles:
-                    silent = [t for t in waiting if t.time is None]
+                    silent = [t for t in waiting if not _has_quote(t)]
                     if silent:
-                        with_data = [t for t in tickers if t.time is not None]
+                        with_data = [t for t in tickers if _has_quote(t)]
                         logger.info(
                             f"{len(silent)} ticker(s) sent no data for "
                             f"{dead_ticker_seconds:g}s "
@@ -522,7 +542,7 @@ class MarketDataClient(IBClient):
                             result = self._process_tickers(with_data, timezone_mapping)
                         break
 
-                if all_have_time:
+                if all_have_quote:
                     # Check for changes since last iteration
                     curr_snapshot = tuple(_get_ticker_snapshot(t) for t in waiting)
                     
@@ -537,21 +557,21 @@ class MarketDataClient(IBClient):
                     if stable_cycles >= 2:
                         ready = True
                 else:
-                    # Reset stability tracking if any ticker loses time
+                    # Reset stability tracking if any ticker loses its quote
                     stable_cycles = 0
                     prev_snapshot = None
                 
                 # Check timeout
                 elapsed = loop.time() - start
                 if elapsed >= timeout:
-                    missing = [t for t in tickers if t.time is None]
+                    missing = [t for t in tickers if not _has_quote(t)]
                     logger.warning(
                         f"Timeout waiting for market data after {elapsed:.1f}s for "
                         f"{len(tickers)} tickers"
                         + (f"; no data for {_describe_tickers(missing)}" if missing else "")
                     )
                     # Still proceed if we have data, even if not fully stable
-                    if all_have_time:
+                    if all_have_quote:
                         logger.info(f"Proceeding with {len(tickers)} tickers despite timeout")
                         ready = True
                     else:
@@ -561,7 +581,7 @@ class MarketDataClient(IBClient):
                         # dropping the whole batch: the caller asked for many
                         # contracts and one dead contract must not blank every
                         # quote in the chunk.
-                        with_data = [t for t in tickers if t.time is not None]
+                        with_data = [t for t in tickers if _has_quote(t)]
                         if with_data:
                             logger.info(f"Proceeding with {len(with_data)}/{len(tickers)} tickers despite timeout")
                             result = self._process_tickers(with_data, timezone_mapping)
@@ -569,7 +589,7 @@ class MarketDataClient(IBClient):
 
             # Process tickers
             if ready:
-              filled = [t for t in tickers if t.time is not None]
+              filled = [t for t in tickers if _has_quote(t)]
               if filled:
                 result = self._process_tickers(filled, timezone_mapping)
 
