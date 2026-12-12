@@ -8,7 +8,7 @@ from ib_async.contract import Contract
 
 from .client import IBClient
 from .contracts import ContractClient
-from app.api.ibkr.ib_constants import LIVE, DELAYED
+from app.api.ibkr.ib_constants import LIVE, DELAYED_FROZEN
 from app.core.setup_logging import logger
 from app.models import MarketData, GreeksData, BarData
 
@@ -354,11 +354,20 @@ class MarketDataClient(IBClient):
       except Exception as e:
         logger.debug(f"Error fetching contract timezones: {e}")
 
-      # Determine market data type based on subscription type
+      # Determine market data type based on subscription type.
+      #
+      # "delayed" selects DELAYED_FROZEN rather than streaming DELAYED: an
+      # account without an API streaming subscription is rejected on LIVE
+      # (10089/10168/354 "requires additional subscription for API"), and
+      # streaming DELAYED serves only a close-only 10167/10091 fallback (plus
+      # 2187 once generic ticks are requested) -- stocks come back silent and
+      # options render stale closing prices. The frozen farm serves full
+      # bid/ask/last/close and option greeks from the snapshot entitlements
+      # those accounts do hold.
       if subscription_type.lower() == "realtime":
         market_data_type = LIVE
       else:
-        market_data_type = DELAYED
+        market_data_type = DELAYED_FROZEN
       self.ib.reqMarketDataType(market_data_type)
 
       # Request market data - use snapshot mode for fast one-time data, otherwise streaming
