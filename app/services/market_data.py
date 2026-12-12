@@ -151,6 +151,9 @@ class MarketDataClient(IBClient):
 
   def _process_tickers(self, tickers: list[dict], timezone_mapping: dict[int, str] | None = None) -> list[MarketData]:
     """Process tickers to extract required fields."""
+    if not tickers:
+      # util.df([]) returns None; every caller below would subscript it.
+      return []
     result = util.df(tickers)
     result["contract_id"] = result["contract"].apply(lambda x: x.conId)
     result["symbol"] = result["contract"].apply(lambda x: x.localSymbol)
@@ -403,6 +406,17 @@ class MarketDataClient(IBClient):
         tickers = []
 
         def _on_error(reqId, errorCode, errorString, contract):
+            # These errors are only terminal under LIVE: an account without
+            # API streaming is rejected and never quoted. The frozen farm
+            # (DELAYED_FROZEN) answers the same contracts with the same
+            # 10089/354/10091/10168 errors *and* delivers the snapshot
+            # seconds later, so rejecting on them would cut the wait off
+            # mid-burst and return partial quotes (time but no bid/ask, or
+            # last/volume without greeks). Under DELAYED_FROZEN a truly
+            # dead contract stays silent and is released by the per-ticker
+            # no-data deadline instead.
+            if market_data_type != LIVE:
+                return
             if errorCode not in _TERMINAL_MARKET_DATA_ERRORS:
                 return
             idx = index_by_contract.get(id(contract)) if contract is not None else None
